@@ -221,6 +221,75 @@ def parse_positive_id(raw_id: str) -> int:
         raise ApiError("معرّف غير صالح", 400)
 
 
+WILAYA_TARIFFS = {
+    "01 - أدرار": {"home": 1400, "desk": 970},
+    "02 - الشلف": {"home": 800, "desk": 520},
+    "03 - الأغواط": {"home": 950, "desk": 670},
+    "04 - أم البواقي": {"home": 750, "desk": 520},
+    "05 - باتنة": {"home": 700, "desk": 520},
+    "06 - بجاية": {"home": 800, "desk": 520},
+    "07 - بسكرة": {"home": 500, "desk": 370},
+    "08 - بشار": {"home": 1100, "desk": 720},
+    "09 - البليدة": {"home": 800, "desk": 520},
+    "10 - البويرة": {"home": 750, "desk": 520},
+    "11 - تمنراست": {"home": 1600, "desk": 1120},
+    "12 - تبسة": {"home": 800, "desk": 520},
+    "13 - تلمسان": {"home": 950, "desk": 620},
+    "14 - تيارت": {"home": 800, "desk": 520},
+    "15 - تيزي وزو": {"home": 800, "desk": 520},
+    "16 - الجزائر": {"home": 650, "desk": 520},
+    "17 - الجلفة": {"home": 950, "desk": 570},
+    "18 - جيجل": {"home": 800, "desk": 520},
+    "19 - سطيف": {"home": 750, "desk": 520},
+    "20 - سعيدة": {"home": 800, "desk": 570},
+    "21 - سكيكدة": {"home": 750, "desk": 520},
+    "22 - سيدي بلعباس": {"home": 800, "desk": 520},
+    "23 - عنابة": {"home": 800, "desk": 520},
+    "24 - قالمة": {"home": 750, "desk": 520},
+    "25 - قسنطينة": {"home": 750, "desk": 520},
+    "26 - المدية": {"home": 800, "desk": 520},
+    "27 - مستغانم": {"home": 800, "desk": 520},
+    "28 - المسيلة": {"home": 800, "desk": 570},
+    "29 - معسكر": {"home": 800, "desk": 520},
+    "30 - ورقلة": {"home": 950, "desk": 670},
+    "31 - وهران": {"home": 800, "desk": 520},
+    "32 - البيض": {"home": 1100, "desk": 670},
+    "33 - إليزي": {"home": None, "desk": None},
+    "34 - برج بوعريريج": {"home": 750, "desk": 520},
+    "35 - بومرداس": {"home": 750, "desk": 520},
+    "36 - الطارف": {"home": 800, "desk": 520},
+    "37 - تندوف": {"home": None, "desk": None},
+    "38 - تيسمسيلت": {"home": 800, "desk": 520},
+    "39 - الوادي": {"home": 900, "desk": 670},
+    "40 - خنشلة": {"home": 600, "desk": 520},
+    "41 - سوق أهراس": {"home": 700, "desk": 520},
+    "42 - تيبازة": {"home": 800, "desk": 520},
+    "43 - ميلة": {"home": 700, "desk": 520},
+    "44 - عين الدفلى": {"home": 800, "desk": 520},
+    "45 - النعامة": {"home": 1100, "desk": 670},
+    "46 - عين تموشنت": {"home": 850, "desk": 520},
+    "47 - غرداية": {"home": 950, "desk": 670},
+    "48 - غليزان": {"home": 800, "desk": 520},
+    "49 - تيميمون": {"home": 1400, "desk": None},
+    "50 - برج باجي مختار": {"home": None, "desk": None},
+    "51 - أولاد جلال": {"home": 950, "desk": 520},
+    "52 - بني عباس": {"home": 1000, "desk": 970},
+    "53 - إن صالح": {"home": 1600, "desk": None},
+    "54 - إن قزام": {"home": 1600, "desk": None},
+    "55 - تقرت": {"home": 950, "desk": 670},
+    "56 - جانت": {"home": None, "desk": None},
+    "57 - المغير": {"home": 900, "desk": None},
+    "58 - المنيعة": {"home": 1000, "desk": None},
+}
+
+
+def get_wilaya_delivery_fee(wilaya: str, delivery_type: str, default_desk: int, default_home: int) -> int | None:
+    tariff = WILAYA_TARIFFS.get(wilaya)
+    if tariff is not None:
+        return tariff["home"] if delivery_type == "للمنزل" else tariff["desk"]
+    return default_home if delivery_type == "للمنزل" else default_desk
+
+
 WILAYAS_JS = """
     const ALL_WILAYAS_COMMUNES = {
       "01 - أدرار": ["أدرار", "رقان", "تيميمون", "أولف", "أوقروت", "أخرى (إدخال يدوي)"],
@@ -282,6 +351,14 @@ WILAYAS_JS = """
       "57 - المغير": ["المغير", "جامعة", "سطيل", "أخرى (إدخال يدوي)"],
       "58 - المنيعة": ["المنيعة", "حاسي القارة", "منصورة", "أخرى (إدخال يدوي)"]
     };
+    const WILAYA_TARIFFS = """ + json.dumps(WILAYA_TARIFFS, ensure_ascii=False) + """;
+    function getWilayaDeliveryFee(wilaya, deliveryType, fallbackDesk, fallbackHome) {
+      const t = WILAYA_TARIFFS[wilaya];
+      if (t) {
+        return deliveryType === 'للمنزل' ? t.home : t.desk;
+      }
+      return deliveryType === 'للمنزل' ? fallbackHome : fallbackDesk;
+    }
 """
 
 SHOP_PAGE = """<!DOCTYPE html>
@@ -291,18 +368,19 @@ SHOP_PAGE = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>طلب شراء — الدفع عند الاستلام</title>
   <style>
-    * { box-sizing: border-box; font-family: Tahoma, Arial, sans-serif; }
-    body { margin: 0; background: #12090d; color: #fff; padding: 12px; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+    body { margin: 0; background: #12090d; color: #fff; padding: 12px; font-weight: 600; }
     .box { max-width: 500px; margin: 10px auto; background: #221018; border: 1px solid rgba(251,113,133,0.3); border-radius: 18px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
-    h1 { margin: 0; font-size: 18px; color: #fda4af; text-align: center; }
-    .sub { text-align: center; font-size: 12px; color: #fbcfe8; }
-    label { display: block; text-align: center; font-size: 13px; font-weight: bold; color: #ffe4e6; margin-bottom: 4px; }
-    input, select, button { width: 100%; height: 38px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.15); padding: 0 12px; font-size: 13px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 800; line-height: 1.4; color: #fda4af; text-align: center; }
+    .sub { text-align: center; font-size: 13px; font-weight: 600; line-height: 1.5; color: #fbcfe8; }
+    label { display: block; text-align: center; font-size: 14px; font-weight: 700; color: #ffe4e6; margin-bottom: 4px; }
+    input, select, button { width: 100%; height: 38px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.15); padding: 0 12px; font-size: 14px; font-weight: 600; }
     input, select { background: #351824; color: #fff; }
-    button { background: #e11d48; color: #fff; font-weight: bold; border: none; cursor: pointer; margin-top: 4px; }
+    input::placeholder { color: rgba(255,255,255,0.65); font-weight: 500; }
+    button { background: #e11d48; color: #fff; font-size: 15px; font-weight: 800; border: none; cursor: pointer; margin-top: 4px; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
-    .msg { display: none; background: #064e3b; color: #a7f3d0; padding: 10px; border-radius: 10px; text-align: center; font-size: 13px; }
-    .err { display: none; background: #7f1d1d; color: #fecaca; padding: 10px; border-radius: 10px; text-align: center; font-size: 13px; }
+    .msg { display: none; background: #064e3b; color: #a7f3d0; padding: 10px; border-radius: 10px; text-align: center; font-size: 14px; font-weight: 700; line-height: 1.5; }
+    .err { display: none; background: #7f1d1d; color: #fecaca; padding: 10px; border-radius: 10px; text-align: center; font-size: 14px; font-weight: 700; line-height: 1.5; }
     .hidden { display: none; }
   </style>
 </head>
@@ -395,16 +473,42 @@ SHOP_PAGE = """<!DOCTYPE html>
       syncCustomCommuneField();
     }
 
+    function syncDeliveryOptions() {
+      const t = WILAYA_TARIFFS[wilayaSelect.value];
+      const deskOpt = deliveryTypeSelect.querySelector('option[value="للمكتب"]');
+      const homeOpt = deliveryTypeSelect.querySelector('option[value="للمنزل"]');
+      if (deskOpt) deskOpt.disabled = Boolean(t && t.desk === null);
+      if (homeOpt) homeOpt.disabled = Boolean(t && t.home === null);
+      if (t) {
+        if (deliveryTypeSelect.value === 'للمكتب' && t.desk === null && t.home !== null) {
+          deliveryTypeSelect.value = 'للمنزل';
+        } else if (deliveryTypeSelect.value === 'للمنزل' && t.home === null && t.desk !== null) {
+          deliveryTypeSelect.value = 'للمكتب';
+        }
+      }
+    }
+
     function calcTotal() {
       const prod = selectedProduct();
       const q = Math.max(1, Number(qtyInput.value || 1));
-      const fee = deliveryTypeSelect.value === 'للمنزل' ? settings.default_home_fee : settings.default_desk_fee;
-      totalInput.value = `${(prod.price * q) + fee} دج (شامل التوصيل ${fee} دج)`;
+      const fee = getWilayaDeliveryFee(wilayaSelect.value, deliveryTypeSelect.value, settings.default_desk_fee, settings.default_home_fee);
+      if (fee === null) {
+        totalInput.value = 'التوصيل غير متوفر لهذه الولاية';
+        submitBtn.disabled = true;
+      } else {
+        totalInput.value = `${(prod.price * q) + fee} دج (شامل التوصيل ${fee} دج)`;
+        submitBtn.disabled = false;
+      }
     }
 
     wilayaSelect.innerHTML = Object.keys(ALL_WILAYAS_COMMUNES).map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join('');
     populateCommunes(wilayaSelect.value);
-    wilayaSelect.addEventListener('change', () => populateCommunes(wilayaSelect.value));
+    syncDeliveryOptions();
+    wilayaSelect.addEventListener('change', () => {
+      populateCommunes(wilayaSelect.value);
+      syncDeliveryOptions();
+      calcTotal();
+    });
     communeSelect.addEventListener('change', syncCustomCommuneField);
     productSelect.addEventListener('change', calcTotal);
     qtyInput.addEventListener('input', calcTotal);
@@ -457,6 +561,7 @@ SHOP_PAGE = """<!DOCTYPE html>
         if (res.ok) {
           e.target.reset();
           populateCommunes(wilayaSelect.value);
+          syncDeliveryOptions();
           calcTotal();
           successBox.style.display = 'block';
         } else {
@@ -759,9 +864,25 @@ ADMIN_PAGE = """<!DOCTYPE html>
     }
 
     function applyDefaultDeliveryFee() {
-      deliveryPriceInput.value = deliveryTypeSelect.value === 'للمنزل'
-        ? settingsData.default_home_fee
-        : settingsData.default_desk_fee;
+      const t = WILAYA_TARIFFS[wilayaSelect.value];
+      const deskOpt = deliveryTypeSelect.querySelector('option[value="للمكتب"]');
+      const homeOpt = deliveryTypeSelect.querySelector('option[value="للمنزل"]');
+      if (deskOpt) deskOpt.disabled = Boolean(t && t.desk === null);
+      if (homeOpt) homeOpt.disabled = Boolean(t && t.home === null);
+      if (t) {
+        if (deliveryTypeSelect.value === 'للمكتب' && t.desk === null && t.home !== null) {
+          deliveryTypeSelect.value = 'للمنزل';
+        } else if (deliveryTypeSelect.value === 'للمنزل' && t.home === null && t.desk !== null) {
+          deliveryTypeSelect.value = 'للمكتب';
+        }
+      }
+      const fee = getWilayaDeliveryFee(
+        wilayaSelect.value,
+        deliveryTypeSelect.value,
+        settingsData.default_desk_fee,
+        settingsData.default_home_fee
+      );
+      deliveryPriceInput.value = fee === null ? 0 : fee;
       updateTotalPreview();
     }
 
@@ -786,8 +907,12 @@ ADMIN_PAGE = """<!DOCTYPE html>
 
     wilayaSelect.innerHTML = Object.keys(ALL_WILAYAS_COMMUNES).map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join('');
     populateCommunes(wilayaSelect.value);
+    applyDefaultDeliveryFee();
 
-    wilayaSelect.addEventListener('change', () => populateCommunes(wilayaSelect.value));
+    wilayaSelect.addEventListener('change', () => {
+      populateCommunes(wilayaSelect.value);
+      applyDefaultDeliveryFee();
+    });
     communeSelect.addEventListener('change', toggleCustomCommune);
     productSelect.addEventListener('change', syncSelectedProductPrice);
     deliveryTypeSelect.addEventListener('change', applyDefaultDeliveryFee);
@@ -1385,11 +1510,14 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         if settings_row is None:
                             raise ApiError("إعدادات التوصيل غير مهيأة", 500)
-                        delivery_price = (
-                            int(settings_row["default_home_fee"])
-                            if delivery_type == "للمنزل"
-                            else int(settings_row["default_desk_fee"])
+                        delivery_price = get_wilaya_delivery_fee(
+                            wilaya,
+                            delivery_type,
+                            int(settings_row["default_desk_fee"]),
+                            int(settings_row["default_home_fee"]),
                         )
+                        if delivery_price is None:
+                            raise ApiError("التوصيل غير متوفر حالياً لهذه الولاية أو نوع التوصيل المختار", 400)
 
                     total_price = (unit_price * quantity) + delivery_price
                     score, risk_label = evaluate_order(conn, phone, wilaya, commune, client_name)
