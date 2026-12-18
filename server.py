@@ -1,35 +1,86 @@
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
+import secrets
 import sqlite3
+import sys
 import threading
 import time
+import traceback
 from datetime import datetime
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "cod_filter.db"
-HOST = "0.0.0.0"
-PORT = 5070
+DB_PATH = Path(os.environ.get("DB_PATH", str(BASE_DIR / "cod_filter.db")))
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "5070"))
+AUTO_SHUTDOWN = ("--auto-shutdown" in sys.argv) or (os.environ.get("AUTO_SHUTDOWN") == "1")
+IDLE_SHUTDOWN_SECONDS = 15
+
+SESSION_TTL_SECONDS = 12 * 3600
+MAX_LOGIN_ATTEMPTS = 5
+LOCKOUT_SECONDS = 60
+MAX_BODY_BYTES = 1024 * 1024  # 1 MB
+
+ALLOWED_STATUSES = {
+    "قيد الانتظار",
+    "مؤكد",
+    "لم يرد",
+    "ملغى",
+    "مُصدّر لـ ZR Express",
+}
+ALLOWED_DELIVERY_TYPES = {"للمكتب", "للمنزل"}
 
 LAST_PING = time.time()
 DASHBOARD_OPENED = False
 
+SESSION_LOCK = threading.Lock()
+SESSIONS: dict[str, float] = {}
+FAILED_LOGINS: dict[str, dict[str, float]] = {}
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
 
 def auto_shutdown_watcher():
     while True:
-        time.sleep(2)
-        if DASHBOARD_OPENED and (time.time() - LAST_PING > 5):
+        time.sleep(3)
+        if AUTO_SHUTDOWN and DASHBOARD_OPENED and (time.time() - LAST_PING > IDLE_SHUTDOWN_SECONDS):
             os._exit(0)
 
 
 def get_conn():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def hash_pin(pin: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return f"pbkdf2_sha256${salt}${dk.hex()}"
+
+
+def verify_pin(stored: str, candidate: str) -> bool:
+    if stored.startswith("pbkdf2_sha256$"):
+        parts = stored.split("$")
+        if len(parts) != 3:
+            return False
+        _, salt, expected_hex = parts
+        dk = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt.encode("utf-8"), 100_000)
+        return hmac.compare_digest(dk.hex(), expected_hex)
+    return hmac.compare_digest(stored, candidate)
 
 
 def init_db():
@@ -90,11 +141,22 @@ def init_db():
         conn.commit()
 
 
+def normalize_phone(phone: str) -> str:
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if digits.startswith("00213") and len(digits) == 14:
+        digits = "0" + digits[5:]
+    elif digits.startswith("213") and len(digits) == 12:
+        digits = "0" + digits[3:]
+    elif len(digits) == 9 and digits.startswith(("5", "6", "7")):
+        digits = "0" + digits
+    return digits
+
+
 def evaluate_order(conn, phone: str, wilaya: str, commune: str, client_name: str):
-    clean_phone = "".join(ch for ch in phone if ch.isdigit())
+    norm_phone = normalize_phone(phone)
     score = 50
 
-    if len(clean_phone) in (9, 10) and clean_phone.startswith(("05", "06", "07", "5", "6", "7")):
+    if len(norm_phone) == 10 and norm_phone.startswith(("05", "06", "07")):
         score += 25
     else:
         score -= 35
@@ -109,10 +171,12 @@ def evaluate_order(conn, phone: str, wilaya: str, commune: str, client_name: str
     else:
         score -= 15
 
-    dup_count = conn.execute(
-        "SELECT COUNT(*) AS c FROM orders WHERE phone = ?", (phone.strip(),)
-    ).fetchone()["c"]
-    if dup_count > 0:
+    existing_phones = conn.execute("SELECT phone FROM orders").fetchall()
+    if norm_phone:
+        is_dup = any(normalize_phone(r["phone"]) == norm_phone for r in existing_phones)
+    else:
+        is_dup = any(r["phone"].strip() == phone.strip() for r in existing_phones)
+    if is_dup:
         score -= 30
 
     score = max(0, min(100, score))
@@ -126,15 +190,46 @@ def evaluate_order(conn, phone: str, wilaya: str, commune: str, client_name: str
     return score, risk_label
 
 
+def sanitize_csv_cell(value) -> str:
+    text = str(value if value is not None else "")
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def parse_int(value, field_name: str, min_val: int = 0, max_val: int | None = None) -> int:
+    if isinstance(value, bool):
+        raise ApiError(f"قيمة غير صالحة للحقل: {field_name}", 400)
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        raise ApiError(f"يجب أن يكون الحقل {field_name} رقماً صحيحاً", 400)
+    if num < min_val:
+        raise ApiError(f"قيمة الحقل {field_name} يجب أن تكون {min_val} على الأقل", 400)
+    if max_val is not None and num > max_val:
+        raise ApiError(f"قيمة الحقل {field_name} يجب ألا تتجاوز {max_val}", 400)
+    return num
+
+
+def parse_positive_id(raw_id: str) -> int:
+    try:
+        val = int(raw_id)
+        if val <= 0:
+            raise ValueError
+        return val
+    except ValueError:
+        raise ApiError("معرّف غير صالح", 400)
+
+
 WILAYAS_JS = """
     const ALL_WILAYAS_COMMUNES = {
-      "07 - بسكرة": ["بسكرة الوسط", "سيدي عقبة", "القنطرة", "طولقة", "الوطاية", "فوغالة", "لواء", "جمورة", "أخرى (إدخال يدوي)"],
       "01 - أدرار": ["أدرار", "رقان", "تيميمون", "أولف", "أوقروت", "أخرى (إدخال يدوي)"],
       "02 - الشلف": ["الشلف", "تنس", "أبو الحسن", "الكريمية", "وادي الفضة", "أخرى (إدخال يدوي)"],
       "03 - الأغواط": ["الأغواط", "آفلو", "قصر الحيران", "بريدة", "أخرى (إدخال يدوي)"],
       "04 - أم البواقي": ["أم البواقي", "عين البيضاء", "عين مليلة", "مسكيانة", "أخرى (إدخال يدوي)"],
       "05 - باتنة": ["باتنة", "بريكة", "عين التوتة", "مروانة", "أريس", "أخرى (إدخال يدوي)"],
       "06 - بجاية": ["بجاية", "أقبو", "سيدي عيش", "خراطة", "تازمالت", "أخرى (إدخال يدوي)"],
+      "07 - بسكرة": ["بسكرة الوسط", "سيدي عقبة", "القنطرة", "طولقة", "الوطاية", "فوغالة", "ليوة", "جمورة", "أخرى (إدخال يدوي)"],
       "08 - بشار": ["بشار", "العبادلة", "القنادسة", "بني عباس", "أخرى (إدخال يدوي)"],
       "09 - البليدة": ["البليدة", "بوفاريك", "الأربعاء", "مفتاح", "بني مراد", "أخرى (إدخال يدوي)"],
       "10 - البويرة": ["البويرة", "الأخضرية", "سور الغزلان", "بشلول", "أخرى (إدخال يدوي)"],
@@ -205,7 +300,9 @@ SHOP_PAGE = """<!DOCTYPE html>
     input, select, button { width: 100%; height: 38px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.15); padding: 0 12px; font-size: 13px; }
     input, select { background: #351824; color: #fff; }
     button { background: #e11d48; color: #fff; font-weight: bold; border: none; cursor: pointer; margin-top: 4px; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     .msg { display: none; background: #064e3b; color: #a7f3d0; padding: 10px; border-radius: 10px; text-align: center; font-size: 13px; }
+    .err { display: none; background: #7f1d1d; color: #fecaca; padding: 10px; border-radius: 10px; text-align: center; font-size: 13px; }
     .hidden { display: none; }
   </style>
 </head>
@@ -238,7 +335,7 @@ SHOP_PAGE = """<!DOCTYPE html>
       </div>
       <div>
         <label>الكمية</label>
-        <input id="qtyInput" name="quantity" type="number" min="1" value="1" required />
+        <input id="qtyInput" name="quantity" type="number" min="1" max="100" value="1" required />
       </div>
       <div>
         <label>نوع التوصيل</label>
@@ -251,14 +348,21 @@ SHOP_PAGE = """<!DOCTYPE html>
         <label>المجموع مع التوصيل</label>
         <input id="totalInput" type="text" readonly style="font-weight:bold;color:#34d399;text-align:center;" />
       </div>
-      <button type="submit">تأكيد الطلب الآن</button>
+      <button id="submitBtn" type="submit">تأكيد الطلب الآن</button>
     </form>
 
     <div id="successBox" class="msg">تم استلام طلبك بنجاح! سنتصل بك قريباً لتأكيد التوصيل.</div>
+    <div id="errorBox" class="err"></div>
   </div>
 
   <script>
 """ + WILAYAS_JS + """
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, ch => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[ch]));
+    }
+
     let settings = { default_desk_fee: 450, default_home_fee: 750 };
     let products = [];
     const productSelect = document.getElementById('productSelect');
@@ -268,15 +372,27 @@ SHOP_PAGE = """<!DOCTYPE html>
     const qtyInput = document.getElementById('qtyInput');
     const deliveryTypeSelect = document.getElementById('deliveryTypeSelect');
     const totalInput = document.getElementById('totalInput');
+    const submitBtn = document.getElementById('submitBtn');
+    const successBox = document.getElementById('successBox');
+    const errorBox = document.getElementById('errorBox');
 
     function selectedProduct() {
-      return products.find(p => p.name === productSelect.value) || { name: 'Soundcore A7PRO', price: 4500 };
+      return products.find(p => p.name === productSelect.value) || products[0] || { name: '', price: 0 };
+    }
+
+    function syncCustomCommuneField() {
+      const isCustom = communeSelect.value === "أخرى (إدخال يدوي)";
+      customCommuneInput.classList.toggle('hidden', !isCustom);
+      customCommuneInput.required = isCustom;
+      if (!isCustom) {
+        customCommuneInput.value = '';
+      }
     }
 
     function populateCommunes(w) {
       const list = ALL_WILAYAS_COMMUNES[w] || ["المركز", "أخرى (إدخال يدوي)"];
-      communeSelect.innerHTML = list.map(c => `<option value="${c}">${c}</option>`).join('');
-      customCommuneInput.classList.toggle('hidden', communeSelect.value !== "أخرى (إدخال يدوي)");
+      communeSelect.innerHTML = list.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+      syncCustomCommuneField();
     }
 
     function calcTotal() {
@@ -286,52 +402,72 @@ SHOP_PAGE = """<!DOCTYPE html>
       totalInput.value = `${(prod.price * q) + fee} دج (شامل التوصيل ${fee} دج)`;
     }
 
-    wilayaSelect.innerHTML = Object.keys(ALL_WILAYAS_COMMUNES).map(w => `<option value="${w}">${w}</option>`).join('');
+    wilayaSelect.innerHTML = Object.keys(ALL_WILAYAS_COMMUNES).map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join('');
     populateCommunes(wilayaSelect.value);
     wilayaSelect.addEventListener('change', () => populateCommunes(wilayaSelect.value));
-    communeSelect.addEventListener('change', () => {
-      const isCustom = communeSelect.value === "أخرى (إدخال يدوي)";
-      customCommuneInput.classList.toggle('hidden', !isCustom);
-      customCommuneInput.required = isCustom;
-    });
+    communeSelect.addEventListener('change', syncCustomCommuneField);
     productSelect.addEventListener('change', calcTotal);
     qtyInput.addEventListener('input', calcTotal);
     deliveryTypeSelect.addEventListener('change', calcTotal);
 
     (async () => {
-      const [sRes, pRes] = await Promise.all([
-        fetch('/api/settings', { cache: 'no-store' }),
-        fetch('/api/products', { cache: 'no-store' })
-      ]);
-      settings = await sRes.json();
-      products = await pRes.json();
-      document.getElementById('shopTitle').textContent = settings.store_title;
-      productSelect.innerHTML = products.map(p => `<option value="${p.name}">${p.name} — ${p.price} دج</option>`).join('');
-      calcTotal();
+      try {
+        const [sRes, pRes] = await Promise.all([
+          fetch('/api/settings', { cache: 'no-store' }),
+          fetch('/api/products', { cache: 'no-store' })
+        ]);
+        if (sRes.ok) settings = await sRes.json();
+        if (pRes.ok) products = await pRes.json();
+        document.getElementById('shopTitle').textContent = settings.store_title || 'Smartech COD Shield';
+        productSelect.innerHTML = products.map(p => `<option value="${esc(p.name)}">${esc(p.name)} — ${esc(p.price)} دج</option>`).join('');
+        calcTotal();
+      } catch (err) {
+        errorBox.textContent = 'تعذر تحميل بيانات المتجر، يرجى تحديث الصفحة.';
+        errorBox.style.display = 'block';
+      }
     })();
 
     document.getElementById('buyerForm').addEventListener('submit', async (e) => {
       e.preventDefault();
+      successBox.style.display = 'none';
+      errorBox.style.display = 'none';
+
       const prod = selectedProduct();
       const data = Object.fromEntries(new FormData(e.target).entries());
       if (data.commune === "أخرى (إدخال يدوي)") {
-        data.commune = customCommuneInput.value.trim() || "أخرى";
+        const customVal = customCommuneInput.value.trim();
+        if (!customVal) {
+          errorBox.textContent = 'يرجى كتابة اسم البلدية.';
+          errorBox.style.display = 'block';
+          return;
+        }
+        data.commune = customVal;
       }
       data.product_name = prod.name;
-      data.unit_price = prod.price;
-      data.delivery_price = data.delivery_type === 'للمنزل' ? settings.default_home_fee : settings.default_desk_fee;
       data.source = 'صفحة الطلب المباشرة';
 
-      const res = await fetch('/api/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-      });
-      if (res.ok) {
-        e.target.reset();
-        populateCommunes(wilayaSelect.value);
-        calcTotal();
-        document.getElementById('successBox').style.display = 'block';
+      submitBtn.disabled = true;
+      try {
+        const res = await fetch('/api/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+        const body = await res.json().catch(() => ({}));
+        if (res.ok) {
+          e.target.reset();
+          populateCommunes(wilayaSelect.value);
+          calcTotal();
+          successBox.style.display = 'block';
+        } else {
+          errorBox.textContent = body.error || 'تعذر إرسال الطلب، يرجى التحقق من البيانات والمحاولة مجدداً.';
+          errorBox.style.display = 'block';
+        }
+      } catch (err) {
+        errorBox.textContent = 'حدث خطأ في الاتصال بالخادم.';
+        errorBox.style.display = 'block';
+      } finally {
+        submitBtn.disabled = false;
       }
     });
   </script>
@@ -354,6 +490,7 @@ ADMIN_PAGE = """<!DOCTYPE html>
     h1 { margin: 0; font-size: 19px; color: #fda4af; }
     .top-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .btn-shop { background: #38bdf8; color: #082f49; width: auto; padding: 0 14px; text-decoration: none; display: inline-flex; align-items: center; height: 38px; border-radius: 10px; font-weight: bold; font-size: 13px; }
+    .btn-logout { background: #475569; color: #fff; width: auto; padding: 0 14px; }
     .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
     .stat { background: #2e1520; border-radius: 14px; padding: 12px; border: 1px solid rgba(255,255,255,0.08); }
     .stat .num { font-size: 22px; font-weight: bold; margin-top: 4px; }
@@ -379,25 +516,36 @@ ADMIN_PAGE = """<!DOCTYPE html>
     th, td { padding: 9px 8px; border-bottom: 1px solid rgba(255,255,255,0.08); text-align: center; }
     th { background: #2e1520; color: #fda4af; }
     .actions { display: flex; gap: 4px; justify-content: center; flex-wrap: wrap; }
-    .hidden { display: none; }
+    .hidden { display: none !important; }
     details summary { cursor: pointer; font-weight: bold; color: #fda4af; font-size: 14px; }
     .lock-overlay { position: fixed; inset: 0; background: #12090d; display: flex; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
     .lock-box { width: 100%; max-width: 360px; background: #221018; border: 1px solid rgba(251,113,133,0.35); border-radius: 18px; padding: 20px; display: flex; flex-direction: column; gap: 12px; text-align: center; }
     .prod-tags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
     .prod-tag { background: #2e1520; border: 1px solid rgba(255,255,255,0.1); padding: 6px 10px; border-radius: 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 8px; }
+    .risk-badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: bold; margin-top: 3px; }
+    .risk-green { background: rgba(16,185,129,0.18); color: #34d399; }
+    .risk-orange { background: rgba(245,158,11,0.18); color: #fbbf24; }
+    .risk-red { background: rgba(239,68,68,0.18); color: #f87171; }
+    .toast { position: fixed; bottom: 18px; left: 18px; z-index: 10000; padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: bold; display: none; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+    .toast.ok-msg { background: #064e3b; color: #a7f3d0; border: 1px solid #10b981; }
+    .toast.err-msg { background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; }
+    .login-err { color: #fca5a5; font-size: 12px; min-height: 16px; }
   </style>
 </head>
 <body>
   <div id="lockScreen" class="lock-overlay">
-    <div class="lock-box">
+    <form id="unlockForm" class="lock-box">
       <h2 style="margin:0;color:#fda4af;font-size:18px;">دخول التاجر — لوحة التحكم</h2>
       <div style="font-size:12px;color:#fbcfe8;">أدخل الرمز السري (الافتراضي: 1234)</div>
-      <input id="pinInput" type="password" placeholder="••••" style="text-align:center;font-size:16px;" />
-      <button type="button" class="btn-primary" id="unlockBtn">فتح لوحة التحكم</button>
-    </div>
+      <input id="pinInput" type="password" placeholder="••••" autocomplete="current-password" style="text-align:center;font-size:16px;" required />
+      <div id="loginError" class="login-err"></div>
+      <button type="submit" class="btn-primary" id="unlockBtn">فتح لوحة التحكم</button>
+    </form>
   </div>
 
-  <div class="container">
+  <div id="toastBox" class="toast"></div>
+
+  <div id="dashboardContent" class="container hidden">
     <div class="card top-bar">
       <div>
         <h1 id="storeTitle">Smartech COD Shield | نظام فلترة وتأكيد الطلبيات</h1>
@@ -406,6 +554,7 @@ ADMIN_PAGE = """<!DOCTYPE html>
       <div class="top-actions">
         <a href="/shop" target="_blank" class="btn-shop">صفحة الشاري (/shop)</a>
         <button type="button" class="btn-export" id="exportBtn">تصدير المؤكدة لـ ZR Express (CSV)</button>
+        <button type="button" class="btn-logout" id="logoutBtn">قفل اللوحة</button>
       </div>
     </div>
 
@@ -440,7 +589,7 @@ ADMIN_PAGE = """<!DOCTYPE html>
         </div>
         <div>
           <label>الكمية</label>
-          <input id="qtyInput" name="quantity" type="number" min="1" value="1" required />
+          <input id="qtyInput" name="quantity" type="number" min="1" max="100" value="1" required />
         </div>
         <div>
           <label>نوع التوصيل</label>
@@ -481,8 +630,12 @@ ADMIN_PAGE = """<!DOCTYPE html>
             <input id="setTitle" name="store_title" required />
           </div>
           <div>
-            <label>الرمز السري للدخول</label>
-            <input id="setPin" name="admin_pin" required />
+            <label>الوصف الفرعي للمتجر</label>
+            <input id="setSubtitle" name="store_subtitle" />
+          </div>
+          <div>
+            <label>رمز سري جديد (اختياري)</label>
+            <input id="setPin" name="admin_pin" type="password" placeholder="اتركه فارغاً للإبقاء على الحالي" autocomplete="new-password" />
           </div>
           <div>
             <label>سعر التوصيل للمكتب (دج)</label>
@@ -499,7 +652,7 @@ ADMIN_PAGE = """<!DOCTYPE html>
 
         <form id="addProductForm" class="settings-grid" style="margin-top:14px;border-top:1px solid rgba(255,255,255,0.08);padding-top:12px;">
           <div>
-            <label>إضافة منتج جديد</label>
+            <label>إضافة / تحديث منتج</label>
             <input name="name" placeholder="اسم المنتج" required />
           </div>
           <div>
@@ -519,6 +672,7 @@ ADMIN_PAGE = """<!DOCTYPE html>
         <button type="button" class="filter-btn active" data-filter="ACTIVE">النشطة (بدون الملغاة)</button>
         <button type="button" class="filter-btn" data-filter="قيد الانتظار">قيد الانتظار</button>
         <button type="button" class="filter-btn" data-filter="مؤكد">مؤكد</button>
+        <button type="button" class="filter-btn" data-filter="لم يرد">لم يرد</button>
         <button type="button" class="filter-btn" data-filter="مُصدّر لـ ZR Express">مُصدّر لـ ZR Express</button>
         <button type="button" class="filter-btn" data-filter="ملغى">ملغى</button>
       </div>
@@ -534,7 +688,7 @@ ADMIN_PAGE = """<!DOCTYPE html>
               <th>التوصيل</th>
               <th>المجموع</th>
               <th>المصدر</th>
-              <th>الدرجة</th>
+              <th>التقييم</th>
               <th>الحالة</th>
               <th>إجراء سريع</th>
             </tr>
@@ -547,6 +701,12 @@ ADMIN_PAGE = """<!DOCTYPE html>
 
   <script>
 """ + WILAYAS_JS + """
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, ch => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[ch]));
+    }
+
     const wilayaSelect = document.getElementById('wilayaSelect');
     const communeSelect = document.getElementById('communeSelect');
     const customCommuneInput = document.getElementById('customCommuneInput');
@@ -556,11 +716,40 @@ ADMIN_PAGE = """<!DOCTYPE html>
     const deliveryTypeSelect = document.getElementById('deliveryTypeSelect');
     const deliveryPriceInput = document.getElementById('deliveryPriceInput');
     const totalPreviewInput = document.getElementById('totalPreviewInput');
+    const lockScreen = document.getElementById('lockScreen');
+    const dashboardContent = document.getElementById('dashboardContent');
+    const toastBox = document.getElementById('toastBox');
+    const loginError = document.getElementById('loginError');
 
-    let settingsData = { store_title: '', store_subtitle: '', admin_pin: '1234', default_desk_fee: 450, default_home_fee: 750 };
+    let settingsData = { store_title: '', store_subtitle: '', default_desk_fee: 450, default_home_fee: 750 };
     let productsList = [];
     let allOrders = [];
     let currentFilter = 'ACTIVE';
+    let toastTimer = null;
+
+    function showToast(msg, isError = false) {
+      toastBox.textContent = msg;
+      toastBox.className = 'toast ' + (isError ? 'err-msg' : 'ok-msg');
+      toastBox.style.display = 'block';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toastBox.style.display = 'none'; }, 3500);
+    }
+
+    function handleUnauthorized() {
+      allOrders = [];
+      document.getElementById('ordersBody').innerHTML = '';
+      dashboardContent.classList.add('hidden');
+      lockScreen.classList.remove('hidden');
+    }
+
+    async function apiFetch(url, options = {}) {
+      const res = await fetch(url, { cache: 'no-store', ...options });
+      if (res.status === 401) {
+        handleUnauthorized();
+        throw new Error('يرجى تسجيل الدخول مجدداً');
+      }
+      return res;
+    }
 
     function updateTotalPreview() {
       const u = Math.max(0, Number(unitPriceInput.value || 0));
@@ -582,19 +771,20 @@ ADMIN_PAGE = """<!DOCTYPE html>
       updateTotalPreview();
     }
 
-    function populateCommunes(wilaya) {
-      const communes = ALL_WILAYAS_COMMUNES[wilaya] || ["المركز", "أخرى (إدخال يدوي)"];
-      communeSelect.innerHTML = communes.map(c => `<option value="${c}">${c}</option>`).join('');
-      toggleCustomCommune();
-    }
-
     function toggleCustomCommune() {
       const isCustom = communeSelect.value === "أخرى (إدخال يدوي)";
       customCommuneInput.classList.toggle("hidden", !isCustom);
       customCommuneInput.required = isCustom;
+      if (!isCustom) customCommuneInput.value = '';
     }
 
-    wilayaSelect.innerHTML = Object.keys(ALL_WILAYAS_COMMUNES).map(w => `<option value="${w}">${w}</option>`).join('');
+    function populateCommunes(wilaya) {
+      const communes = ALL_WILAYAS_COMMUNES[wilaya] || ["المركز", "أخرى (إدخال يدوي)"];
+      communeSelect.innerHTML = communes.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+      toggleCustomCommune();
+    }
+
+    wilayaSelect.innerHTML = Object.keys(ALL_WILAYAS_COMMUNES).map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join('');
     populateCommunes(wilayaSelect.value);
 
     wilayaSelect.addEventListener('change', () => populateCommunes(wilayaSelect.value));
@@ -603,45 +793,75 @@ ADMIN_PAGE = """<!DOCTYPE html>
     deliveryTypeSelect.addEventListener('change', applyDefaultDeliveryFee);
     [unitPriceInput, qtyInput, deliveryPriceInput].forEach(el => el.addEventListener('input', updateTotalPreview));
 
-    document.getElementById('unlockBtn').addEventListener('click', () => {
-      if (document.getElementById('pinInput').value === settingsData.admin_pin) {
-        sessionStorage.setItem('cod_unlocked', '1');
-        document.getElementById('lockScreen').style.display = 'none';
-      } else {
-        alert('الرمز السري غير صحيح');
+    document.getElementById('unlockForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      loginError.textContent = '';
+      const pin = document.getElementById('pinInput').value;
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          loginError.textContent = data.error || 'الرمز السري غير صحيح';
+          return;
+        }
+        document.getElementById('pinInput').value = '';
+        lockScreen.classList.add('hidden');
+        dashboardContent.classList.remove('hidden');
+        await Promise.all([loadSettingsAndProducts(true), loadOrders()]);
+      } catch (err) {
+        loginError.textContent = 'تعذر الاتصال بالخادم';
       }
     });
 
-    async function loadSettingsAndProducts() {
+    document.getElementById('logoutBtn').addEventListener('click', async () => {
+      await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+      handleUnauthorized();
+    });
+
+    async function loadSettingsAndProducts(applyDefaults = false) {
       const [sRes, pRes] = await Promise.all([
-        fetch('/api/settings', { cache: 'no-store' }),
-        fetch('/api/products', { cache: 'no-store' })
+        apiFetch('/api/settings'),
+        apiFetch('/api/products')
       ]);
       settingsData = await sRes.json();
       productsList = await pRes.json();
-
-      if (sessionStorage.getItem('cod_unlocked') === '1') {
-        document.getElementById('lockScreen').style.display = 'none';
-      }
 
       document.getElementById('storeTitle').textContent = settingsData.store_title;
       document.getElementById('storeSubtitle').textContent = settingsData.store_subtitle;
       document.title = settingsData.store_title;
       document.getElementById('setTitle').value = settingsData.store_title;
-      document.getElementById('setPin').value = settingsData.admin_pin;
+      document.getElementById('setSubtitle').value = settingsData.store_subtitle;
+      document.getElementById('setPin').value = '';
       document.getElementById('setDeskFee').value = settingsData.default_desk_fee;
       document.getElementById('setHomeFee').value = settingsData.default_home_fee;
 
-      productSelect.innerHTML = productsList.map(p => `<option value="${p.name}">${p.name}</option>`).join('');
+      const prevProduct = productSelect.value;
+      productSelect.innerHTML = productsList.map(p => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join('');
+      if (prevProduct && productsList.some(p => p.name === prevProduct)) {
+        productSelect.value = prevProduct;
+      }
+
       document.getElementById('productTags').innerHTML = productsList.map(p => `
         <span class="prod-tag">
-          <b>${p.name}</b> (${p.price} دج)
-          ${productsList.length > 1 ? `<button type="button" class="btn-sm bad" onclick="deleteProduct(${p.id})">×</button>` : ''}
+          <b>${esc(p.name)}</b> (${esc(p.price)} دج)
+          ${productsList.length > 1 ? `<button type="button" class="btn-sm bad" onclick="deleteProduct(${Number(p.id)})">×</button>` : ''}
         </span>
       `).join('');
 
-      syncSelectedProductPrice();
-      applyDefaultDeliveryFee();
+      if (applyDefaults) {
+        syncSelectedProductPrice();
+        applyDefaultDeliveryFee();
+      }
+    }
+
+    function riskClass(score) {
+      if (score >= 75) return 'risk-green';
+      if (score >= 45) return 'risk-orange';
+      return 'risk-red';
     }
 
     function renderTable() {
@@ -651,28 +871,32 @@ ADMIN_PAGE = """<!DOCTYPE html>
 
       document.getElementById('ordersBody').innerHTML = rows.map(o => `
         <tr>
-          <td>${o.id}</td>
-          <td>${o.client_name}</td>
-          <td dir="ltr">${o.phone}</td>
-          <td>${o.wilaya} - ${o.commune}</td>
-          <td>${o.product_name} × ${o.quantity}</td>
-          <td>${o.delivery_type} (${o.delivery_price} دج)</td>
-          <td><b>${o.total_price} دج</b></td>
-          <td>${o.source}</td>
-          <td><b>${o.score}/100</b></td>
-          <td>${o.status}</td>
+          <td>${Number(o.id)}</td>
+          <td>${esc(o.client_name)}</td>
+          <td dir="ltr">${esc(o.phone)}</td>
+          <td>${esc(o.wilaya)} - ${esc(o.commune)}</td>
+          <td>${esc(o.product_name)} × ${Number(o.quantity)}</td>
+          <td>${esc(o.delivery_type)} (${Number(o.delivery_price)} دج)</td>
+          <td><b>${Number(o.total_price)} دج</b></td>
+          <td>${esc(o.source)}</td>
+          <td>
+            <b>${Number(o.score)}/100</b><br/>
+            <span class="risk-badge ${riskClass(Number(o.score))}">${esc(o.risk_label)}</span>
+          </td>
+          <td>${esc(o.status)}</td>
           <td class="actions">
-            <button class="btn-sm ok" onclick="setStatus(${o.id}, 'مؤكد')">مؤكد</button>
-            <button class="btn-sm warn" onclick="setStatus(${o.id}, 'لم يرد')">لم يرد</button>
-            <button class="btn-sm bad" onclick="setStatus(${o.id}, 'ملغى')">ملغى</button>
-            <button class="btn-sm del" onclick="deleteOrder(${o.id})">حذف</button>
+            <button type="button" class="btn-sm ok" onclick="setStatus(${Number(o.id)}, 'مؤكد')">مؤكد</button>
+            <button type="button" class="btn-sm warn" onclick="setStatus(${Number(o.id)}, 'لم يرد')">لم يرد</button>
+            <button type="button" class="btn-sm bad" onclick="setStatus(${Number(o.id)}, 'ملغى')">ملغى</button>
+            <button type="button" class="btn-sm del" onclick="deleteOrder(${Number(o.id)})">حذف</button>
           </td>
         </tr>
       `).join('');
     }
 
     async function loadOrders() {
-      const res = await fetch('/api/orders', { cache: 'no-store' });
+      const res = await apiFetch('/api/orders');
+      if (!res.ok) return;
       allOrders = await res.json();
 
       const activeOrders = allOrders.filter(o => o.status !== 'ملغى');
@@ -701,100 +925,181 @@ ADMIN_PAGE = """<!DOCTYPE html>
     });
 
     async function setStatus(id, status) {
-      await fetch(`/api/orders/${id}/status`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status })
-      });
-      await loadOrders();
+      try {
+        const res = await apiFetch(`/api/orders/${id}/status`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'تعذر تحديث الحالة', true);
+          return;
+        }
+        await loadOrders();
+        showToast(`تم تحديث حالة الطلب #${id} إلى ${status}`);
+      } catch (err) {
+        showToast(err.message || 'خطأ في الاتصال', true);
+      }
     }
 
     async function deleteOrder(id) {
-      await fetch(`/api/orders/${id}/delete`, { method: 'POST' });
-      await loadOrders();
+      if (!confirm(`هل أنت متأكد من حذف الطلب #${id}؟`)) return;
+      try {
+        const res = await apiFetch(`/api/orders/${id}/delete`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'تعذر حذف الطلب', true);
+          return;
+        }
+        await loadOrders();
+        showToast(`تم حذف الطلب #${id}`);
+      } catch (err) {
+        showToast(err.message || 'خطأ في الاتصال', true);
+      }
     }
 
     async function deleteProduct(id) {
-      await fetch(`/api/products/${id}/delete`, { method: 'POST' });
-      await loadSettingsAndProducts();
+      if (!confirm('هل تريد حذف هذا المنتج من القائمة؟')) return;
+      try {
+        const res = await apiFetch(`/api/products/${id}/delete`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'تعذر حذف المنتج', true);
+          return;
+        }
+        await loadSettingsAndProducts(false);
+        syncSelectedProductPrice();
+        showToast('تم حذف المنتج بنجاح');
+      } catch (err) {
+        showToast(err.message || 'خطأ في الاتصال', true);
+      }
     }
 
     document.getElementById('settingsForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const payload = Object.fromEntries(new FormData(e.target).entries());
-      payload.store_subtitle = settingsData.store_subtitle;
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      await loadSettingsAndProducts();
+      try {
+        const res = await apiFetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'تعذر حفظ الإعدادات', true);
+          return;
+        }
+        await loadSettingsAndProducts(true);
+        showToast('تم حفظ الإعدادات بنجاح');
+      } catch (err) {
+        showToast(err.message || 'خطأ في الاتصال', true);
+      }
     });
 
     document.getElementById('addProductForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const payload = Object.fromEntries(new FormData(e.target).entries());
-      await fetch('/api/products', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      e.target.reset();
-      await loadSettingsAndProducts();
+      try {
+        const res = await apiFetch('/api/products', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'تعذر إضافة المنتج', true);
+          return;
+        }
+        e.target.reset();
+        await loadSettingsAndProducts(false);
+        showToast('تمت إضافة / تحديث المنتج بنجاح');
+      } catch (err) {
+        showToast(err.message || 'خطأ في الاتصال', true);
+      }
     });
 
     document.getElementById('exportBtn').addEventListener('click', async () => {
-      const res = await fetch('/api/export/zr-express');
-      if (!res.ok) return;
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'zr_express_confirmed.csv';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      await loadOrders();
+      try {
+        const res = await apiFetch('/api/export/zr-express', { method: 'POST' });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          showToast(errData.error || 'لا توجد طلبيات مؤكدة للتصدير', true);
+          return;
+        }
+        const exportedCount = res.headers.get('X-Exported-Count') || '';
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'zr_express_confirmed.csv';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        await loadOrders();
+        showToast(`تم تصدير ${exportedCount} طلبية مؤكدة بنجاح`);
+      } catch (err) {
+        showToast(err.message || 'تعذر تصدير الملف', true);
+      }
     });
 
     document.getElementById('orderForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const formData = Object.fromEntries(new FormData(e.target).entries());
       if (formData.commune === "أخرى (إدخال يدوي)") {
-        formData.commune = customCommuneInput.value.trim() || "أخرى";
+        const customVal = customCommuneInput.value.trim();
+        if (!customVal) {
+          showToast('يرجى كتابة اسم البلدية', true);
+          return;
+        }
+        formData.commune = customVal;
       }
 
-      await fetch('/api/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData)
-      });
+      try {
+        const res = await apiFetch('/api/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(formData)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'تعذر إضافة الطلب', true);
+          return;
+        }
 
-      const currentWilaya = wilayaSelect.value;
-      const currentDeliveryType = deliveryTypeSelect.value;
-      e.target.reset();
-      wilayaSelect.value = currentWilaya;
-      populateCommunes(currentWilaya);
-      syncSelectedProductPrice();
-      qtyInput.value = '1';
-      deliveryTypeSelect.value = currentDeliveryType;
-      applyDefaultDeliveryFee();
-      await loadOrders();
+        const currentWilaya = wilayaSelect.value;
+        const currentDeliveryType = deliveryTypeSelect.value;
+        e.target.reset();
+        wilayaSelect.value = currentWilaya;
+        populateCommunes(currentWilaya);
+        syncSelectedProductPrice();
+        qtyInput.value = '1';
+        deliveryTypeSelect.value = currentDeliveryType;
+        applyDefaultDeliveryFee();
+        await loadOrders();
+        showToast(`تمت إضافة الطلب #${data.id} (التقييم: ${data.score}/100)`);
+      } catch (err) {
+        showToast(err.message || 'خطأ في الاتصال', true);
+      }
     });
 
     setInterval(() => {
       fetch('/api/ping', { cache: 'no-store' }).catch(() => {});
-    }, 2000);
-
-    window.addEventListener('pagehide', () => {
-      navigator.sendBeacon('/api/close');
-    });
+    }, 3000);
 
     (async () => {
-      await loadSettingsAndProducts();
-      await loadOrders();
-      updateTotalPreview();
+      try {
+        const res = await fetch('/api/auth/status', { cache: 'no-store' });
+        const status = await res.json();
+        if (status.authenticated) {
+          lockScreen.classList.add('hidden');
+          dashboardContent.classList.remove('hidden');
+          await Promise.all([loadSettingsAndProducts(true), loadOrders()]);
+        }
+      } catch (err) {
+        // Keep lock screen visible
+      }
     })();
   </script>
 </body>
@@ -803,184 +1108,411 @@ ADMIN_PAGE = """<!DOCTYPE html>
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send_json(self, payload, status=200):
+    def _send_json(self, payload, status=200, extra_headers=None):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html(self, html: str, status=200):
+        body = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _get_session_token(self) -> str | None:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return None
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+        except Exception:
+            return None
+        morsel = cookie.get("cod_session")
+        return morsel.value if morsel else None
+
+    def _is_authenticated(self) -> bool:
+        token = self._get_session_token()
+        if not token:
+            return False
+        now = time.time()
+        with SESSION_LOCK:
+            exp = SESSIONS.get(token)
+            if exp is None:
+                return False
+            if exp < now:
+                SESSIONS.pop(token, None)
+                return False
+            return True
+
+    def _require_auth(self):
+        if not self._is_authenticated():
+            raise ApiError("غير مصرح — يرجى تسجيل الدخول", 401)
+
+    def _read_json(self) -> dict:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ApiError("ترويسة Content-Length غير صالحة", 400)
+        if length < 0 or length > MAX_BODY_BYTES:
+            raise ApiError("حجم الطلب غير صالح", 400)
+        raw = self.rfile.read(length) if length else b"{}"
+        if not raw.strip():
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ApiError("صيغة JSON غير صالحة", 400)
+        if not isinstance(data, dict):
+            raise ApiError("يجب أن يكون جسم الطلب كائن JSON", 400)
+        return data
+
+    def _client_ip(self) -> str:
+        forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return forwarded or self.client_address[0]
+
     def do_GET(self):
         global DASHBOARD_OPENED, LAST_PING
-        parsed = urlparse(self.path)
-        if parsed.path == "/":
-            DASHBOARD_OPENED = True
-            LAST_PING = time.time()
-            body = ADMIN_PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif parsed.path == "/api/ping":
-            LAST_PING = time.time()
-            self._send_json({"ok": True})
-        elif parsed.path == "/shop":
-            body = SHOP_PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif parsed.path == "/api/settings":
-            with get_conn() as conn:
-                row = dict(conn.execute("SELECT * FROM settings WHERE id = 1").fetchone())
-            self._send_json(row)
-        elif parsed.path == "/api/products":
-            with get_conn() as conn:
-                rows = [dict(r) for r in conn.execute("SELECT * FROM products ORDER BY id ASC").fetchall()]
-            self._send_json(rows)
-        elif parsed.path == "/api/orders":
-            with get_conn() as conn:
-                rows = [dict(r) for r in conn.execute("SELECT * FROM orders ORDER BY id DESC").fetchall()]
-            self._send_json(rows)
-        elif parsed.path == "/api/export/zr-express":
-            with get_conn() as conn:
-                rows = conn.execute(
-                    "SELECT * FROM orders WHERE status = 'مؤكد' ORDER BY id ASC"
-                ).fetchall()
-                conn.execute(
-                    "UPDATE orders SET status = 'مُصدّر لـ ZR Express' WHERE status = 'مؤكد'"
-                )
-                conn.commit()
-
-            buf = io.StringIO()
-            writer = csv.writer(buf)
-            writer.writerow(["Nom", "Telephone", "Wilaya", "Commune", "Produit", "Quantite", "Type_Livraison", "Prix_Livraison", "Total_COD", "Source"])
-            for r in rows:
-                writer.writerow(
-                    [r["client_name"], r["phone"], r["wilaya"], r["commune"], r["product_name"], r["quantity"], r["delivery_type"], r["delivery_price"], r["total_price"], r["source"]]
-                )
-            raw = ("\ufeff" + buf.getvalue()).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="zr_express_confirmed.csv"')
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-        else:
-            self._send_json({"error": "Not found"}, 404)
+        try:
+            parsed = urlparse(self.path)
+            if parsed.path == "/":
+                DASHBOARD_OPENED = True
+                LAST_PING = time.time()
+                self._send_html(ADMIN_PAGE)
+            elif parsed.path == "/api/ping":
+                LAST_PING = time.time()
+                self._send_json({"ok": True})
+            elif parsed.path == "/shop":
+                self._send_html(SHOP_PAGE)
+            elif parsed.path == "/api/auth/status":
+                self._send_json({"authenticated": self._is_authenticated()})
+            elif parsed.path == "/api/settings":
+                with get_conn() as conn:
+                    row = conn.execute(
+                        "SELECT id, store_title, store_subtitle, default_desk_fee, default_home_fee FROM settings WHERE id = 1"
+                    ).fetchone()
+                if row is None:
+                    raise ApiError("إعدادات المتجر غير مهيأة", 500)
+                self._send_json(dict(row))
+            elif parsed.path == "/api/products":
+                with get_conn() as conn:
+                    rows = [dict(r) for r in conn.execute("SELECT id, name, price FROM products ORDER BY id ASC").fetchall()]
+                self._send_json(rows)
+            elif parsed.path == "/api/orders":
+                self._require_auth()
+                with get_conn() as conn:
+                    rows = [dict(r) for r in conn.execute("SELECT * FROM orders ORDER BY id DESC").fetchall()]
+                self._send_json(rows)
+            else:
+                self._send_json({"error": "Not found"}, 404)
+        except ApiError as e:
+            self._send_json({"error": e.message}, e.status)
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            self._send_json({"error": "خطأ داخلي في الخادم"}, 500)
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length) if length else b"{}"
-        data = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+        try:
+            parsed = urlparse(self.path)
+            data = self._read_json()
 
-        if parsed.path == "/api/close":
-            self._send_json({"ok": True})
-            threading.Timer(0.5, lambda: os._exit(0)).start()
-        elif parsed.path == "/api/settings":
-            title = str(data.get("store_title", "")).strip() or "Smartech COD Shield"
-            subtitle = str(data.get("store_subtitle", "")).strip() or ""
-            admin_pin = str(data.get("admin_pin", "1234")).strip() or "1234"
-            desk_fee = max(0, int(data.get("default_desk_fee", 450) or 0))
-            home_fee = max(0, int(data.get("default_home_fee", 750) or 0))
-            with get_conn() as conn:
-                conn.execute(
-                    """
-                    UPDATE settings
-                    SET store_title = ?, store_subtitle = ?, admin_pin = ?, default_desk_fee = ?, default_home_fee = ?
-                    WHERE id = 1
-                    """,
-                    (title, subtitle, admin_pin, desk_fee, home_fee),
-                )
-                conn.commit()
-            self._send_json({"ok": True})
-        elif parsed.path == "/api/products":
-            name = str(data.get("name", "")).strip()
-            price = max(0, int(data.get("price", 0) or 0))
-            if name:
+            if parsed.path == "/api/close":
+                if not AUTO_SHUTDOWN:
+                    raise ApiError("إغلاق السيرفر عن بُعد غير مفعّل", 403)
+                self._require_auth()
+                self._send_json({"ok": True})
+                threading.Timer(0.5, lambda: os._exit(0)).start()
+                return
+
+            if parsed.path == "/api/auth/login":
+                ip = self._client_ip()
+                now = time.time()
+                with SESSION_LOCK:
+                    rec = FAILED_LOGINS.get(ip)
+                    if rec and rec["locked_until"] > now:
+                        wait_s = int(rec["locked_until"] - now) + 1
+                        raise ApiError(f"تم حظر المحاولات مؤقتاً، انتظر {wait_s} ثانية", 429)
+
+                pin = str(data.get("pin", "")).strip()
                 with get_conn() as conn:
-                    conn.execute("INSERT OR REPLACE INTO products (name, price) VALUES (?, ?)", (name, price))
-                    conn.commit()
-            self._send_json({"ok": True})
-        elif parsed.path.startswith("/api/products/") and parsed.path.endswith("/delete"):
-            parts = parsed.path.strip("/").split("/")
-            prod_id = int(parts[2])
-            with get_conn() as conn:
-                conn.execute("DELETE FROM products WHERE id = ?", (prod_id,))
-                conn.commit()
-            self._send_json({"ok": True})
-        elif parsed.path == "/api/orders":
-            client_name = str(data.get("client_name", "")).strip()
-            phone = str(data.get("phone", "")).strip()
-            wilaya = str(data.get("wilaya", "")).strip()
-            commune = str(data.get("commune", "")).strip()
-            product_name = str(data.get("product_name", "Soundcore A7PRO")).strip() or "Soundcore A7PRO"
-            unit_price = max(0, int(data.get("unit_price", 0) or 0))
-            quantity = max(1, int(data.get("quantity", 1) or 1))
-            delivery_type = str(data.get("delivery_type", "للمكتب")).strip() or "للمكتب"
-            delivery_price = max(0, int(data.get("delivery_price", 0) or 0))
-            total_price = (unit_price * quantity) + delivery_price
-            source = str(data.get("source", "TikTok Ads")).strip() or "TikTok Ads"
+                    row = conn.execute("SELECT admin_pin FROM settings WHERE id = 1").fetchone()
+                if row is None or not pin or not verify_pin(row["admin_pin"], pin):
+                    with SESSION_LOCK:
+                        rec = FAILED_LOGINS.setdefault(ip, {"attempts": 0, "locked_until": 0.0})
+                        rec["attempts"] += 1
+                        if rec["attempts"] >= MAX_LOGIN_ATTEMPTS:
+                            rec["locked_until"] = now + LOCKOUT_SECONDS
+                            rec["attempts"] = 0
+                    raise ApiError("الرمز السري غير صحيح", 401)
 
-            with get_conn() as conn:
-                score, risk_label = evaluate_order(conn, phone, wilaya, commune, client_name)
-                cur = conn.execute(
-                    """
-                    INSERT INTO orders
-                    (created_at, client_name, phone, wilaya, commune, product_name, unit_price, quantity, delivery_type, delivery_price, total_price, source, score, risk_label, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'قيد الانتظار')
-                    """,
-                    (
-                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        client_name,
-                        phone,
-                        wilaya,
-                        commune,
-                        product_name,
-                        unit_price,
-                        quantity,
-                        delivery_type,
-                        delivery_price,
-                        total_price,
-                        source,
-                        score,
-                        risk_label,
-                    ),
+                token = secrets.token_urlsafe(32)
+                with SESSION_LOCK:
+                    FAILED_LOGINS.pop(ip, None)
+                    SESSIONS[token] = now + SESSION_TTL_SECONDS
+                cookie_hdr = f"cod_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}"
+                self._send_json({"ok": True}, 200, [("Set-Cookie", cookie_hdr)])
+                return
+
+            if parsed.path == "/api/auth/logout":
+                token = self._get_session_token()
+                if token:
+                    with SESSION_LOCK:
+                        SESSIONS.pop(token, None)
+                self._send_json(
+                    {"ok": True},
+                    200,
+                    [("Set-Cookie", "cod_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")],
                 )
-                conn.commit()
-                created = dict(
-                    conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
-                )
-            self._send_json(created, 201)
-        elif parsed.path.startswith("/api/orders/") and parsed.path.endswith("/status"):
-            parts = parsed.path.strip("/").split("/")
-            order_id = int(parts[2])
-            status = str(data.get("status", "قيد الانتظار")).strip()
-            with get_conn() as conn:
-                conn.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
-                conn.commit()
-            self._send_json({"ok": True, "id": order_id, "status": status})
-        elif parsed.path.startswith("/api/orders/") and parsed.path.endswith("/delete"):
-            parts = parsed.path.strip("/").split("/")
-            order_id = int(parts[2])
-            with get_conn() as conn:
-                conn.execute("DELETE FROM orders WHERE id = ?", (order_id,))
-                conn.commit()
-            self._send_json({"ok": True, "deleted_id": order_id})
-        else:
+                return
+
+            if parsed.path == "/api/settings":
+                self._require_auth()
+                title = str(data.get("store_title", "")).strip()
+                if not title:
+                    raise ApiError("اسم المتجر مطلوب", 400)
+                subtitle = str(data.get("store_subtitle", "")).strip()
+                new_pin = str(data.get("admin_pin", "")).strip()
+                desk_fee = parse_int(data.get("default_desk_fee", 450), "سعر التوصيل للمكتب", 0)
+                home_fee = parse_int(data.get("default_home_fee", 750), "سعر التوصيل للمنزل", 0)
+                with get_conn() as conn:
+                    if new_pin:
+                        if len(new_pin) < 4:
+                            raise ApiError("الرمز السري يجب أن يكون 4 أحرف/أرقام على الأقل", 400)
+                        conn.execute(
+                            """
+                            UPDATE settings
+                            SET store_title = ?, store_subtitle = ?, admin_pin = ?, default_desk_fee = ?, default_home_fee = ?
+                            WHERE id = 1
+                            """,
+                            (title, subtitle, hash_pin(new_pin), desk_fee, home_fee),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE settings
+                            SET store_title = ?, store_subtitle = ?, default_desk_fee = ?, default_home_fee = ?
+                            WHERE id = 1
+                            """,
+                            (title, subtitle, desk_fee, home_fee),
+                        )
+                    conn.commit()
+                self._send_json({"ok": True})
+                return
+
+            if parsed.path == "/api/products":
+                self._require_auth()
+                name = str(data.get("name", "")).strip()
+                if not name:
+                    raise ApiError("اسم المنتج مطلوب", 400)
+                price = parse_int(data.get("price", 0), "سعر المنتج", 0)
+                with get_conn() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO products (name, price) VALUES (?, ?)
+                        ON CONFLICT(name) DO UPDATE SET price = excluded.price
+                        """,
+                        (name, price),
+                    )
+                    conn.commit()
+                self._send_json({"ok": True})
+                return
+
+            if parsed.path.startswith("/api/products/") and parsed.path.endswith("/delete"):
+                self._require_auth()
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 4:
+                    raise ApiError("مسار غير صالح", 404)
+                prod_id = parse_positive_id(parts[2])
+                with get_conn() as conn:
+                    count_p = conn.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"]
+                    if count_p <= 1:
+                        raise ApiError("لا يمكن حذف آخر منتج في القائمة", 400)
+                    cur = conn.execute("DELETE FROM products WHERE id = ?", (prod_id,))
+                    conn.commit()
+                    if cur.rowcount == 0:
+                        raise ApiError("المنتج غير موجود", 404)
+                self._send_json({"ok": True})
+                return
+
+            if parsed.path == "/api/orders":
+                client_name = str(data.get("client_name", "")).strip()
+                phone = str(data.get("phone", "")).strip()
+                wilaya = str(data.get("wilaya", "")).strip()
+                commune = str(data.get("commune", "")).strip()
+                if not client_name or not phone or not wilaya or not commune:
+                    raise ApiError("يرجى ملء الاسم، الهاتف، الولاية، والبلدية", 400)
+
+                product_name = str(data.get("product_name", "")).strip()
+                if not product_name:
+                    raise ApiError("يرجى اختيار المنتج", 400)
+
+                quantity = parse_int(data.get("quantity", 1), "الكمية", 1, 100)
+                delivery_type = str(data.get("delivery_type", "للمكتب")).strip()
+                if delivery_type not in ALLOWED_DELIVERY_TYPES:
+                    raise ApiError("نوع التوصيل غير صالح", 400)
+
+                source = str(data.get("source", "TikTok Ads")).strip() or "TikTok Ads"
+                is_admin = self._is_authenticated()
+
+                with get_conn() as conn:
+                    prod_row = conn.execute(
+                        "SELECT price FROM products WHERE name = ?", (product_name,)
+                    ).fetchone()
+                    settings_row = conn.execute(
+                        "SELECT default_desk_fee, default_home_fee FROM settings WHERE id = 1"
+                    ).fetchone()
+
+                    if is_admin and "unit_price" in data and str(data.get("unit_price")).strip() != "":
+                        unit_price = parse_int(data.get("unit_price"), "سعر المنتج", 0)
+                    else:
+                        if prod_row is None:
+                            raise ApiError("المنتج المحدد غير موجود", 400)
+                        unit_price = int(prod_row["price"])
+
+                    if is_admin and "delivery_price" in data and str(data.get("delivery_price")).strip() != "":
+                        delivery_price = parse_int(data.get("delivery_price"), "سعر التوصيل", 0)
+                    else:
+                        if settings_row is None:
+                            raise ApiError("إعدادات التوصيل غير مهيأة", 500)
+                        delivery_price = (
+                            int(settings_row["default_home_fee"])
+                            if delivery_type == "للمنزل"
+                            else int(settings_row["default_desk_fee"])
+                        )
+
+                    total_price = (unit_price * quantity) + delivery_price
+                    score, risk_label = evaluate_order(conn, phone, wilaya, commune, client_name)
+                    cur = conn.execute(
+                        """
+                        INSERT INTO orders
+                        (created_at, client_name, phone, wilaya, commune, product_name, unit_price, quantity, delivery_type, delivery_price, total_price, source, score, risk_label, status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'قيد الانتظار')
+                        """,
+                        (
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            client_name,
+                            phone,
+                            wilaya,
+                            commune,
+                            product_name,
+                            unit_price,
+                            quantity,
+                            delivery_type,
+                            delivery_price,
+                            total_price,
+                            source,
+                            score,
+                            risk_label,
+                        ),
+                    )
+                    conn.commit()
+                    created = dict(
+                        conn.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
+                    )
+                self._send_json(created, 201)
+                return
+
+            if parsed.path.startswith("/api/orders/") and parsed.path.endswith("/status"):
+                self._require_auth()
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 4:
+                    raise ApiError("مسار غير صالح", 404)
+                order_id = parse_positive_id(parts[2])
+                status = str(data.get("status", "")).strip()
+                if status not in ALLOWED_STATUSES:
+                    raise ApiError("حالة الطلب غير صالحة", 400)
+                with get_conn() as conn:
+                    cur = conn.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
+                    conn.commit()
+                    if cur.rowcount == 0:
+                        raise ApiError("الطلب غير موجود", 404)
+                self._send_json({"ok": True, "id": order_id, "status": status})
+                return
+
+            if parsed.path.startswith("/api/orders/") and parsed.path.endswith("/delete"):
+                self._require_auth()
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 4:
+                    raise ApiError("مسار غير صالح", 404)
+                order_id = parse_positive_id(parts[2])
+                with get_conn() as conn:
+                    cur = conn.execute("DELETE FROM orders WHERE id = ?", (order_id,))
+                    conn.commit()
+                    if cur.rowcount == 0:
+                        raise ApiError("الطلب غير موجود", 404)
+                self._send_json({"ok": True, "deleted_id": order_id})
+                return
+
+            if parsed.path == "/api/export/zr-express":
+                self._require_auth()
+                with get_conn() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    rows = conn.execute(
+                        "SELECT * FROM orders WHERE status = 'مؤكد' ORDER BY id ASC"
+                    ).fetchall()
+                    if not rows:
+                        conn.rollback()
+                        raise ApiError("لا توجد طلبيات مؤكدة للتصدير حالياً", 400)
+                    ids = [r["id"] for r in rows]
+                    placeholders = ",".join("?" for _ in ids)
+                    conn.execute(
+                        f"UPDATE orders SET status = 'مُصدّر لـ ZR Express' WHERE id IN ({placeholders})",
+                        ids,
+                    )
+                    conn.commit()
+
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(["Nom", "Telephone", "Wilaya", "Commune", "Produit", "Quantite", "Type_Livraison", "Prix_Livraison", "Total_COD", "Source"])
+                for r in rows:
+                    writer.writerow([
+                        sanitize_csv_cell(r["client_name"]),
+                        sanitize_csv_cell(r["phone"]),
+                        sanitize_csv_cell(r["wilaya"]),
+                        sanitize_csv_cell(r["commune"]),
+                        sanitize_csv_cell(r["product_name"]),
+                        r["quantity"],
+                        sanitize_csv_cell(r["delivery_type"]),
+                        r["delivery_price"],
+                        r["total_price"],
+                        sanitize_csv_cell(r["source"]),
+                    ])
+                raw = ("\ufeff" + buf.getvalue()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="zr_express_confirmed.csv"')
+                self.send_header("X-Exported-Count", str(len(rows)))
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             self._send_json({"error": "Not found"}, 404)
+        except ApiError as e:
+            self._send_json({"error": e.message}, e.status)
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            self._send_json({"error": "خطأ داخلي في الخادم"}, 500)
 
     def log_message(self, format, *args):
-        return
+        sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] {self.address_string()} - {format % args}\n")
 
 
 if __name__ == "__main__":
     init_db()
-    threading.Thread(target=auto_shutdown_watcher, daemon=True).start()
+    if AUTO_SHUTDOWN:
+        threading.Thread(target=auto_shutdown_watcher, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"COD Filter running at http://127.0.0.1:{PORT}")
     server.serve_forever()
